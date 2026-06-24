@@ -1,0 +1,393 @@
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <WiFiManager.h>
+#include <EEPROM.h>
+#include <ESP8266HTTPClient.h>
+#include <ESP8266httpUpdate.h>
+#include <time.h>
+
+#define RELAY1           D1
+#define RELAY2           D2
+#define WATER_FLOAT_PIN  D5
+#define RESET_BUTTON     0     // GPIO0 = 板载 FLASH 按钮
+#define LIGHT_SENSOR_PIN D6   // LM393 光敏传感器 DO 输出
+
+// ── 设备ID ──────────────────────────────────────────────────
+String deviceId;
+char   mqttClientId[32];
+char   mqtt_status_topic_buf[64];
+char   mqtt_cmd_topic_buf[64];
+
+// ── MQTT ────────────────────────────────────────────────────
+const char* mqtt_server = "你自己的emqx链接";
+const int   mqtt_port   = 8883;
+const char* mqtt_user   = "emqx设置的账号";
+const char* mqtt_pass   = "emqx密码";
+
+const String firmware_url = "ota阿里云链接";
+
+// ── EEPROM 地址 ──────────────────────────────────────────────
+#define EEPROM_VALID_FLAG  0
+#define EEPROM_TIMER_EN    1
+#define EEPROM_START_HOUR  2
+#define EEPROM_START_MIN   3
+#define EEPROM_END_HOUR    4
+#define EEPROM_END_MIN     5
+#define EEPROM_VALID_MAGIC 0xAB
+
+// ── 状态变量 ─────────────────────────────────────────────────
+bool lamp1      = false;
+bool isWaterLow = false;
+
+// 定时器
+bool timerEnabled = false;
+int  startHour = 15, startMin = 0;
+int  endHour   = 17, endMin   = 30;
+
+// 光敏防抖
+bool          isDark         = false;   // 经防抖确认的光线状态
+bool          confirmedDark  = false;   // 同 isDark，供定时器使用
+bool          pendingDark    = false;   // 待确认的新状态
+unsigned long lightChangeTime = 0;
+const unsigned long LIGHT_DEBOUNCE_MS = 5000UL;  // 光敏稳定5秒才确认
+
+// 最短亮灯时间（防止频繁开关）
+unsigned long lampOnTime = 0;
+const unsigned long LAMP_MIN_ON_MS = 180000UL;   // 最短亮灯3分钟
+
+// ✅ 手动覆盖：手动关灯后定时器不再自动开灯
+bool manualOverride = false;
+
+// 继电器2脉冲
+bool          relay2_active    = false;
+unsigned long relay2_open_time = 0;
+const unsigned long RELAY2_PULSE_MS = 400UL;
+
+// 水位防抖
+unsigned long last_shuiwei_time = 0;
+const unsigned long DEBOUNCE_MS = 200;
+
+// 心跳
+unsigned long lastHeartbeat = 0;
+const unsigned long HEARTBEAT_INTERVAL = 300000UL;  // 5分钟
+
+// MQTT 重连
+unsigned long lastReconnectAttempt = 0;
+const unsigned long RECONNECT_INTERVAL = 5000UL;
+
+bool ota_requested = false;
+
+WiFiClientSecure espClient;
+PubSubClient     mqttClient(espClient);
+
+// ── 函数声明 ─────────────────────────────────────────────────
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+void startRemoteOTA();
+void publishAllStatuses();
+void saveTimerToEEPROM();
+void loadTimerFromEEPROM();
+
+// ── EEPROM ───────────────────────────────────────────────────
+void saveTimerToEEPROM() {
+  EEPROM.write(EEPROM_VALID_FLAG,  EEPROM_VALID_MAGIC);
+  EEPROM.write(EEPROM_TIMER_EN,    timerEnabled ? 1 : 0);
+  EEPROM.write(EEPROM_START_HOUR,  startHour);
+  EEPROM.write(EEPROM_START_MIN,   startMin);
+  EEPROM.write(EEPROM_END_HOUR,    endHour);
+  EEPROM.write(EEPROM_END_MIN,     endMin);
+  EEPROM.commit();
+  Serial.println("定时器已保存到 EEPROM");
+}
+
+void loadTimerFromEEPROM() {
+  if (EEPROM.read(EEPROM_VALID_FLAG) == EEPROM_VALID_MAGIC) {
+    timerEnabled = EEPROM.read(EEPROM_TIMER_EN) == 1;
+    startHour    = EEPROM.read(EEPROM_START_HOUR);
+    startMin     = EEPROM.read(EEPROM_START_MIN);
+    endHour      = EEPROM.read(EEPROM_END_HOUR);
+    endMin       = EEPROM.read(EEPROM_END_MIN);
+    Serial.printf("从 EEPROM 恢复定时器: %s %02d:%02d - %02d:%02d\n",
+                  timerEnabled ? "启用" : "关闭",
+                  startHour, startMin, endHour, endMin);
+  } else {
+    Serial.println("EEPROM 无有效数据，使用默认定时器");
+  }
+}
+
+// ── setup ───────────────────────────────────────────────────
+void setup() {
+  Serial.begin(115200);
+  EEPROM.begin(512);
+
+  uint32_t chipId = ESP.getChipId();
+  deviceId = "ESP_" + String(chipId, HEX);
+  deviceId.toUpperCase();
+  snprintf(mqttClientId,           sizeof(mqttClientId),           "ESP8266_%08X", chipId);
+  snprintf(mqtt_status_topic_buf,  sizeof(mqtt_status_topic_buf),  "home/esp8266/status/%s", deviceId.c_str());
+  snprintf(mqtt_cmd_topic_buf,     sizeof(mqtt_cmd_topic_buf),     "home/esp8266/cmd/%s",    deviceId.c_str());
+
+  Serial.printf("设备ID: %s\n",   deviceId.c_str());
+  Serial.printf("状态主题: %s\n", mqtt_status_topic_buf);
+  Serial.printf("命令主题: %s\n", mqtt_cmd_topic_buf);
+
+  pinMode(RELAY1,          OUTPUT);
+  pinMode(RELAY2,          OUTPUT);
+  pinMode(WATER_FLOAT_PIN, INPUT_PULLUP);
+  pinMode(RESET_BUTTON,    INPUT_PULLUP);
+  pinMode(LIGHT_SENSOR_PIN, INPUT);
+
+  digitalWrite(RELAY1, LOW);
+  digitalWrite(RELAY2, LOW);
+
+  loadTimerFromEEPROM();
+
+  WiFiManager wifiManager;
+  wifiManager.setTimeout(30);
+  if (!wifiManager.autoConnect("ESP_Smart_Home")) {
+    Serial.println("WiFi连接超时，继续运行本地功能");
+  }
+
+  configTime(28800, 0, "ntp.aliyun.com", "pool.ntp.org");
+
+  espClient.setInsecure();
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setCallback(mqttCallback);
+  mqttClient.setKeepAlive(60);  // ✅ 修复：防止MQTT因超时断连
+
+  Serial.println("系统初始化完成！");
+}
+
+// ── MQTT 回调 ─────────────────────────────────────────────────
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  msg.trim();
+  Serial.printf("收到命令: %s\n", msg.c_str());
+
+  if (msg == "ON1") {
+    lamp1 = true;
+    manualOverride = false;  // ✅ 手动开灯：恢复自动控制
+    digitalWrite(RELAY1, HIGH);
+    mqttClient.publish(mqtt_status_topic_buf, "ON1");
+
+  } else if (msg == "OFF1") {
+    lamp1 = false;
+    manualOverride = true;   // ✅ 手动关灯：屏蔽定时器自动开灯
+    digitalWrite(RELAY1, LOW);
+    mqttClient.publish(mqtt_status_topic_buf, "OFF1");
+
+  } else if (msg == "OPEN2") {
+    digitalWrite(RELAY2, HIGH);
+    relay2_active    = true;
+    relay2_open_time = millis();
+    mqttClient.publish(mqtt_status_topic_buf, "LOCK_TRIGGERED");
+
+  } else if (msg.startsWith("SET_TIMER_")) {
+    // 格式: SET_TIMER_<en>_<HH:MM>_<HH:MM>
+    timerEnabled = (msg.substring(10, 11) == "1");
+    int p1 = msg.indexOf('_', 11);
+    int p2 = msg.indexOf('_', p1 + 1);
+    if (p1 != -1 && p2 != -1) {
+      String s1 = msg.substring(p1 + 1, p2);
+      String s2 = msg.substring(p2 + 1);
+      startHour = s1.substring(0, 2).toInt();
+      startMin  = s1.substring(3, 5).toInt();
+      endHour   = s2.substring(0, 2).toInt();
+      endMin    = s2.substring(3, 5).toInt();
+      Serial.printf("定时器: %s %02d:%02d - %02d:%02d\n",
+                    timerEnabled ? "启用" : "关闭",
+                    startHour, startMin, endHour, endMin);
+      saveTimerToEEPROM();
+      manualOverride = false;  // 重新设置定时器后解除手动覆盖
+    } else {
+      Serial.println("定时器格式错误，已忽略");
+    }
+
+  } else if (msg == "DO_OTA_UPDATE") {
+    ota_requested = true;
+
+  } else if (msg == "WHO_IS_ONLINE") {
+    publishAllStatuses();
+  }
+}
+
+// ── 发布全部状态 ──────────────────────────────────────────────
+void publishAllStatuses() {
+  String onlineMsg = "ONLINE_" + deviceId;
+  mqttClient.publish(mqtt_status_topic_buf, onlineMsg.c_str());
+  mqttClient.publish(mqtt_status_topic_buf, lamp1      ? "ON1"             : "OFF1");
+  mqttClient.publish(mqtt_status_topic_buf, isWaterLow ? "WATER_LOW_ALARM" : "WATER_NORMAL");
+  // ✅ 修复：加入光敏状态上报
+  mqttClient.publish(mqtt_status_topic_buf, confirmedDark ? "DARK" : "BRIGHT");
+
+  char timerMsg[40];
+  snprintf(timerMsg, sizeof(timerMsg), "TIMER_INFO_%d_%02d:%02d_%02d:%02d",
+           timerEnabled ? 1 : 0, startHour, startMin, endHour, endMin);
+  mqttClient.publish(mqtt_status_topic_buf, timerMsg);
+
+  lastHeartbeat = millis();
+}
+
+// ── OTA ──────────────────────────────────────────────────────
+void startRemoteOTA() {
+  Serial.println("开始远程OTA升级...");
+  mqttClient.publish(mqtt_status_topic_buf, "OTA_START");
+
+  WiFiClient client;
+  ESPhttpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  t_httpUpdate_return ret = ESPhttpUpdate.update(client, firmware_url);
+
+  switch (ret) {
+    case HTTP_UPDATE_OK:
+      mqttClient.publish(mqtt_status_topic_buf, "OTA_OK");
+      delay(1500);
+      ESP.restart();
+      break;
+    case HTTP_UPDATE_FAILED:
+      Serial.printf("OTA失败: %d %s\n",
+                    ESPhttpUpdate.getLastError(),
+                    ESPhttpUpdate.getLastErrorString().c_str());
+      mqttClient.publish(mqtt_status_topic_buf, "OTA_FAIL");
+      break;
+    case HTTP_UPDATE_NO_UPDATES:
+      mqttClient.publish(mqtt_status_topic_buf, "OTA_NO_NEW");
+      break;
+  }
+}
+
+// ── loop ─────────────────────────────────────────────────────
+void loop() {
+
+  // ── MQTT 重连 ──────────────────────────────────────────────
+  if (!mqttClient.connected()) {
+    if (millis() - lastReconnectAttempt >= RECONNECT_INTERVAL) {
+      lastReconnectAttempt = millis();
+      if (mqttClient.connect(mqttClientId, mqtt_user, mqtt_pass)) {
+        mqttClient.subscribe(mqtt_cmd_topic_buf);
+        Serial.println("MQTT已连接");
+        publishAllStatuses();
+      } else {
+        Serial.printf("MQTT连接失败，状态码: %d\n", mqttClient.state());
+      }
+    }
+  }
+  mqttClient.loop();
+
+  // ── 继电器2脉冲结束 ────────────────────────────────────────
+  if (relay2_active && millis() - relay2_open_time >= RELAY2_PULSE_MS) {
+    digitalWrite(RELAY2, LOW);
+    relay2_active = false;
+  }
+
+  // ── 水位传感器防抖 ─────────────────────────────────────────
+  bool currentFloatState = (digitalRead(WATER_FLOAT_PIN) == LOW);
+  if (currentFloatState != isWaterLow) {
+    if (last_shuiwei_time == 0) {
+      last_shuiwei_time = millis();
+    } else if (millis() - last_shuiwei_time >= DEBOUNCE_MS) {
+      isWaterLow = currentFloatState;
+      last_shuiwei_time = 0;
+      if (mqttClient.connected()) {
+        mqttClient.publish(mqtt_status_topic_buf,
+                           isWaterLow ? "WATER_LOW_ALARM" : "WATER_NORMAL");
+        lastHeartbeat = millis();
+      }
+    }
+  } else {
+    last_shuiwei_time = 0;
+  }
+
+  // ── 定时 + 光敏联动控灯 ────────────────────────────────────
+  if (timerEnabled) {
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    if (t->tm_year > 100) {  // NTP已同步
+      int current = t->tm_hour * 60 + t->tm_min;
+      int start   = startHour  * 60 + startMin;
+      int end     = endHour    * 60 + endMin;
+
+      // ✅ 修复：支持跨午夜时间段（如22:00-06:00）
+      bool inTimeRange;
+      if (start <= end) {
+        inTimeRange = (current >= start && current < end);
+      } else {
+        inTimeRange = (current >= start || current < end);
+      }
+
+      // ── 光敏防抖处理 ──────────────────────────────────────
+      bool rawDark = (digitalRead(LIGHT_SENSOR_PIN) == HIGH);
+      if (rawDark != confirmedDark) {
+        if (lightChangeTime == 0) {
+          lightChangeTime = millis();
+          pendingDark = rawDark;
+        } else if (rawDark == pendingDark &&
+                   millis() - lightChangeTime >= LIGHT_DEBOUNCE_MS) {
+          // ✅ 稳定5秒才确认变化
+          bool wasConfirmed = confirmedDark;
+          confirmedDark   = pendingDark;
+          lightChangeTime = 0;
+          // 光线变化时上报状态
+          if (mqttClient.connected() && confirmedDark != wasConfirmed) {
+            mqttClient.publish(mqtt_status_topic_buf,
+                               confirmedDark ? "DARK" : "BRIGHT");
+          }
+        } else if (rawDark != pendingDark) {
+          // 还没稳定又变回去了，重置计时
+          lightChangeTime = 0;
+        }
+      } else {
+        lightChangeTime = 0;
+      }
+      isDark = confirmedDark;
+      // ──────────────────────────────────────────────────────
+
+      // ✅ 手动覆盖：手动关灯后定时器不强制开灯
+      bool shouldBeOn = inTimeRange && isDark && !manualOverride;
+
+      if (shouldBeOn && !lamp1) {
+        lamp1     = true;
+        lampOnTime = millis();
+        digitalWrite(RELAY1, HIGH);
+        if (mqttClient.connected()) mqttClient.publish(mqtt_status_topic_buf, "ON1");
+        Serial.println("定时+光敏: 开灯");
+
+      } else if (!shouldBeOn && lamp1) {
+        // ✅ 最短亮灯3分钟，防止路过时频繁开关
+        if (millis() - lampOnTime >= LAMP_MIN_ON_MS) {
+          lamp1 = false;
+          digitalWrite(RELAY1, LOW);
+          if (mqttClient.connected()) mqttClient.publish(mqtt_status_topic_buf, "OFF1");
+          Serial.println("定时+光敏: 关灯");
+        }
+      }
+    }
+  }
+
+  // ── 5分钟心跳 ──────────────────────────────────────────────
+  if (millis() - lastHeartbeat >= HEARTBEAT_INTERVAL) {
+    if (mqttClient.connected()) publishAllStatuses();
+  }
+
+  // ── OTA（在loop里执行，避免阻塞MQTT回调）──────────────────
+  if (ota_requested) {
+    ota_requested = false;
+    startRemoteOTA();
+  }
+
+  // ── 长按FLASH键3秒重置WiFi ───────────────────────────────
+  static unsigned long resetPressTime = 0;
+  static bool resetTriggered = false;
+  if (digitalRead(RESET_BUTTON) == LOW) {
+    if (resetPressTime == 0) resetPressTime = millis();
+    if (!resetTriggered && millis() - resetPressTime >= 3000) {
+      resetTriggered = true;
+      Serial.println("长按FLASH键：清除WiFi配置，重启...");
+      WiFiManager wm;
+      wm.resetSettings();
+      ESP.restart();
+    }
+  } else {
+    resetPressTime = 0;
+    resetTriggered = false;
+  }
+}
